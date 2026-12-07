@@ -1101,6 +1101,70 @@ def test_youtube_oembed_and_fallback():
     print(f"  - fetch_youtube_oembed title: '{oembed['title']}' | author: '{oembed['author_name']}': OK")
     print("  [OK] YouTube oEmbed & Bot-Block Audio Stream Fallback verified!")
 
+async def test_tiktok_concurrency_and_webhook_async():
+    print("\n[31] Testing Concurrent TikTok Rate-Limiter, Markdown Escaping & Webhook Endpoint...")
+    import os
+    from services.video_downloader import download_video_async, cleanup_file
+    from handlers.video_handlers import _escape_md
+
+    # 1. Markdown escaping for TikTok hashtags/usernames with underscores
+    raw_caption = "#khmer_song_remix2017🇰🇭🎧 #កំពត_ផ្ទះ_ខ្ញុំ🏡🙆 *test*"
+    escaped = _escape_md(raw_caption)
+    assert "\\_" in escaped and "\\*" in escaped
+    print("  - _escape_md handles underscores & asterisks cleanly: OK")
+
+    # 2. Concurrent TikTok downloads (previously failed 2/3 with Free Api Limit)
+    urls = [
+        "https://vt.tiktok.com/ZSs3QN2JX",
+        "https://vt.tiktok.com/ZSs3Qt2Lx",
+        "https://vt.tiktok.com/ZSs3QmPfS",
+    ]
+    results = await asyncio.gather(*(download_video_async(u) for u in urls))
+    for u, r in zip(urls, results):
+        assert r.success is True, f"Concurrent TikTok download failed for {u}: {r.error_message}"
+        assert r.file_path and os.path.exists(r.file_path)
+        cleanup_file(r.file_path)
+    print(f"  - Concurrent TikTok downloads (3/3 succeeded with rate-limiter): OK")
+
+    # 3. Webhook handler test on health_server
+    import httpx
+    from http.server import ThreadingHTTPServer
+    import threading
+    from services.health_server import HealthCheckHandler, set_telegram_app
+
+    class _DummyBot:
+        id = 123
+    class _DummyApp:
+        bot = _DummyBot()
+        def __init__(self):
+            self.update_queue = asyncio.Queue()
+
+    dummy_app = _DummyApp()
+    loop = asyncio.get_running_loop()
+    set_telegram_app(dummy_app, loop, secret_token="test_secret_123")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HealthCheckHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r_bad = await client.post(f"http://127.0.0.1:{port}/webhook", json={"update_id": 1})
+            assert r_bad.status_code == 403, f"Expected 403 without secret, got {r_bad.status_code}"
+            r_ok = await client.post(
+                f"http://127.0.0.1:{port}/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test_secret_123"},
+                json={"update_id": 999999}
+            )
+            assert r_ok.status_code == 200, f"Expected 200 with secret, got {r_ok.status_code}"
+        await asyncio.sleep(0.05)
+        assert not dummy_app.update_queue.empty(), "Webhook should enqueue Update onto update_queue"
+        print("  - Webhook POST security & queue delivery verified: OK")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        set_telegram_app(None, None, "")
+    print("  [OK] Concurrent TikTok Rate-Limiter, Markdown Escaping & Webhook Endpoint verified!")
+
 if __name__ == "__main__":
     test_holiday_calendar()
     test_database()
@@ -1132,4 +1196,5 @@ if __name__ == "__main__":
     asyncio.run(test_calendar_service_async())
     asyncio.run(test_web_builder_service_async())
     test_youtube_oembed_and_fallback()
-    print("\n🎉 ALL 30 TEST SUITES PASSED SUCCESSFULLY! ✅")
+    asyncio.run(test_tiktok_concurrency_and_webhook_async())
+    print("\n🎉 ALL 31 TEST SUITES PASSED SUCCESSFULLY! ✅")

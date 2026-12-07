@@ -410,22 +410,66 @@ def main():
     # Register Global Error Handler (suppresses transient cloud redeployment conflicts)
     app.add_error_handler(error_handler)
     
-    print("\n✅ Bot ដំណើរការរួចរាល់ហើយ! (Bot is running via polling...)")
-    print("👉 ចូល Telegram រួចវាយពាក្យ /start ដើម្បីសាកល្បង។\n")
-    
-    # Start Polling with infinite bootstrap retries so temporary 502/network errors from Telegram never crash the container
-    import time
-    while True:
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        # Cloud Webhook mode: wakes Render container automatically whenever any Telegram message arrives
+        import asyncio
+        import hashlib
+        from telegram import Update
+        from services.health_server import set_telegram_app
+
+        webhook_url = f"{render_url}/webhook"
+        secret_token = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:24]
+
+        async def _run_webhook_server():
+            loop = asyncio.get_running_loop()
+            async with app:
+                await app.start()
+                set_telegram_app(app, loop, secret_token=secret_token)
+
+                for attempt in range(1, 15):
+                    try:
+                        await app.bot.set_webhook(
+                            url=webhook_url,
+                            secret_token=secret_token,
+                            drop_pending_updates=False,
+                            allowed_updates=Update.ALL_TYPES,
+                        )
+                        logger.info(f"Telegram Webhook registered: {webhook_url}")
+                        break
+                    except Exception as e_wh:
+                        logger.warning(f"Webhook setup attempt {attempt} failed: {e_wh}. Retrying in 3s...")
+                        await asyncio.sleep(3)
+
+                stop_event = asyncio.Event()
+                try:
+                    await stop_event.wait()
+                finally:
+                    await app.stop()
+
+        print(f"\n✅ Bot ដំណើរការរួចរាល់ហើយ! (Bot is running via Webhook: {webhook_url})")
+        print("👉 ចូល Telegram រួចវាយពាក្យ /start ដើម្បីសាកល្បង។\n")
         try:
-            app.run_polling(
-                drop_pending_updates=False,
-                bootstrap_retries=-1,
-                timeout=20,
-            )
-            break
-        except Exception as e_poll:
-            logger.warning(f"Polling loop encountered network glitch: {e_poll}. Retrying in 3 seconds...")
-            time.sleep(3)
+            asyncio.run(_run_webhook_server())
+        except (KeyboardInterrupt, SystemExit):
+            pass
+    else:
+        print("\n✅ Bot ដំណើរការរួចរាល់ហើយ! (Bot is running via polling...)")
+        print("👉 ចូល Telegram រួចវាយពាក្យ /start ដើម្បីសាកល្បង។\n")
+        
+        # Start Polling with infinite bootstrap retries so temporary 502/network errors from Telegram never crash the container
+        import time
+        while True:
+            try:
+                app.run_polling(
+                    drop_pending_updates=False,
+                    bootstrap_retries=-1,
+                    timeout=20,
+                )
+                break
+            except Exception as e_poll:
+                logger.warning(f"Polling loop encountered network glitch: {e_poll}. Retrying in 3 seconds...")
+                time.sleep(3)
 
 if __name__ == "__main__":
     main()

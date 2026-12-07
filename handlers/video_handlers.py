@@ -45,6 +45,14 @@ from handlers.command_handlers import (
 
 logger = logging.getLogger(__name__)
 
+def _escape_md(text: str) -> str:
+    """Escape Telegram Markdown v1 special characters in dynamic titles/usernames."""
+    if not text:
+        return ""
+    for ch in ("_", "*", "`", "["):
+        text = text.replace(ch, f"\\{ch}")
+    return text
+
 # Temporary in-memory cache for media tokens (token -> URL)
 URL_TOKEN_CACHE: Dict[str, str] = {}
 
@@ -446,10 +454,11 @@ async def handle_video_message(update: Update, context: ContextTypes.DEFAULT_TYP
     reply_markup = InlineKeyboardMarkup(buttons)
 
     # Send uploading status
+    safe_title = _escape_md(result.title[:60])
     try:
         await status_msg.edit_text(
             f"📤 *ទាញយកជោគជ័យ!* កំពុង Upload វីដេអូទៅ Telegram...\n"
-            f"🎬 ចំណងជើង: *{result.title[:60]}*\n"
+            f"🎬 ចំណងជើង: *{safe_title}*\n"
             f"📦 ទំហំ: *{result.file_size_mb} MB*\n\n"
             f"💡 _អ្នកអាចចុចទាញយកជា MP3 ឬរូប Cover ខាងក្រោម_ 👇",
             reply_markup=reply_markup,
@@ -463,45 +472,82 @@ async def handle_video_message(update: Update, context: ContextTypes.DEFAULT_TYP
     # Send the media file (Audio or Video)
     try:
         sent_media = None
+        escaped_title = _escape_md(result.title[:300])
+        escaped_uploader = _escape_md(result.uploader[:80])
         if result.is_audio:
             caption = (
-                f"🎵 *{result.title}*\n"
-                f"👤 អ្នកបង្កើត: {result.uploader}\n"
+                f"🎵 *{escaped_title}*\n"
+                f"👤 អ្នកបង្កើត: {escaped_uploader}\n"
                 f"📦 ទំហំ: {result.file_size_mb} MB\n"
                 f"🔗 {url}\n\n"
                 f"✨ ទាញយកដោយ Smart Assistant Bot (Audio Bypass) 🚀"
-            )
+            )[:1000]
             with open(result.file_path, "rb") as audio_file:
-                sent_media = await update.message.reply_audio(
-                    audio=audio_file,
-                    title=result.title,
-                    performer=result.uploader,
-                    duration=result.duration,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                    parse_mode="Markdown",
-                    read_timeout=900.0,
-                    write_timeout=900.0,
-                )
+                try:
+                    sent_media = await update.message.reply_audio(
+                        audio=audio_file,
+                        title=result.title,
+                        performer=result.uploader,
+                        duration=result.duration,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                        parse_mode="Markdown",
+                        read_timeout=900.0,
+                        write_timeout=900.0,
+                    )
+                except Exception as e_md:
+                    if "parse entities" in str(e_md).lower() or "entity" in str(e_md).lower():
+                        audio_file.seek(0)
+                        plain_cap = f"🎵 {result.title[:300]}\n👤 អ្នកបង្កើត: {result.uploader[:80]}\n📦 ទំហំ: {result.file_size_mb} MB\n🔗 {url}"[:1000]
+                        sent_media = await update.message.reply_audio(
+                            audio=audio_file,
+                            title=result.title,
+                            performer=result.uploader,
+                            duration=result.duration,
+                            caption=plain_cap,
+                            reply_markup=reply_markup,
+                            parse_mode=None,
+                            read_timeout=900.0,
+                            write_timeout=900.0,
+                        )
+                    else:
+                        raise
         else:
             caption = (
-                f"🎬 *{result.title}*\n"
-                f"👤 អ្នកបង្កើត: {result.uploader}\n"
+                f"🎬 *{escaped_title}*\n"
+                f"👤 អ្នកបង្កើត: {escaped_uploader}\n"
                 f"📦 ទំហំ: {result.file_size_mb} MB\n"
                 f"🔗 {url}\n\n"
                 f"✨ ទាញយកដោយ Smart Assistant Bot 🚀"
-            )
+            )[:1000]
             with open(result.file_path, "rb") as video_file:
-                sent_media = await update.message.reply_video(
-                    video=video_file,
-                    caption=caption,
-                    duration=result.duration,
-                    supports_streaming=True,
-                    reply_markup=reply_markup,
-                    parse_mode="Markdown",
-                    read_timeout=900.0,
-                    write_timeout=900.0,
-                )
+                try:
+                    sent_media = await update.message.reply_video(
+                        video=video_file,
+                        caption=caption,
+                        duration=result.duration,
+                        supports_streaming=True,
+                        reply_markup=reply_markup,
+                        parse_mode="Markdown",
+                        read_timeout=900.0,
+                        write_timeout=900.0,
+                    )
+                except Exception as e_md:
+                    if "parse entities" in str(e_md).lower() or "entity" in str(e_md).lower():
+                        video_file.seek(0)
+                        plain_cap = f"🎬 {result.title[:300]}\n👤 អ្នកបង្កើត: {result.uploader[:80]}\n📦 ទំហំ: {result.file_size_mb} MB\n🔗 {url}"[:1000]
+                        sent_media = await update.message.reply_video(
+                            video=video_file,
+                            caption=plain_cap,
+                            duration=result.duration,
+                            supports_streaming=True,
+                            reply_markup=reply_markup,
+                            parse_mode=None,
+                            read_timeout=900.0,
+                            write_timeout=900.0,
+                        )
+                    else:
+                        raise
             
         log_download(chat.id, url, result.title)
 

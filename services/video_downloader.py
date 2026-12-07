@@ -1,8 +1,10 @@
 import os
 import re
+import time
 import uuid
 import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import httpx
@@ -11,6 +13,10 @@ import yt_dlp
 from config import DOWNLOAD_DIR, MAX_FILE_SIZE_MB
 
 logger = logging.getLogger(__name__)
+
+# Global rate-limiter for tikwm.com (Free API allows 1 request/second)
+_TIKWM_LOCK = threading.Lock()
+_LAST_TIKWM_CALL = 0.0
 
 # URL pattern to match common video links
 URL_REGEX = re.compile(
@@ -103,6 +109,34 @@ class VideoDownloadResult:
         self.is_photo_slideshow = is_photo_slideshow
         self.music_url = music_url
 
+def _fetch_tikwm_metadata(client: httpx.Client, url: str) -> Dict[str, Any]:
+    """Thread-safe, rate-limited POST to tikwm.com API (1 req/sec limit on free tier)."""
+    global _LAST_TIKWM_CALL
+    last_data: Dict[str, Any] = {}
+    for attempt in range(3):
+        with _TIKWM_LOCK:
+            elapsed = time.monotonic() - _LAST_TIKWM_CALL
+            if elapsed < 1.25:
+                time.sleep(1.25 - elapsed)
+            _LAST_TIKWM_CALL = time.monotonic()
+            resp = client.post('https://www.tikwm.com/api/', data={'url': url, 'hd': 1})
+
+        if resp.status_code != 200:
+            time.sleep(1.2)
+            continue
+
+        data = resp.json()
+        last_data = data
+        if data.get('code') == 0:
+            return data
+
+        err_msg = str(data.get('msg', '')).lower()
+        if "limit" in err_msg or "second" in err_msg or "frequent" in err_msg:
+            time.sleep(1.4)
+            continue
+        return data
+    return last_data
+
 def _download_tiktok_api(url: str, download_folder: Path, audio_only: bool = False) -> VideoDownloadResult:
     """High-speed watermark-free TikTok downloader via dedicated API."""
     try:
@@ -110,11 +144,10 @@ def _download_tiktok_api(url: str, download_folder: Path, audio_only: bool = Fal
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         }
         with httpx.Client(timeout=30) as client:
-            resp = client.post('https://www.tikwm.com/api/', data={'url': url, 'hd': 1})
-            if resp.status_code != 200:
+            data = _fetch_tikwm_metadata(client, url)
+            if not data:
                 return VideoDownloadResult(success=False, error_message="Failed to contact TikTok API service.")
-            
-            data = resp.json()
+
             if data.get('code') != 0:
                 err_msg = data.get('msg', 'Unknown TikTok error')
                 return VideoDownloadResult(success=False, error_message=f"TikTok Error: {err_msg}")
@@ -158,18 +191,18 @@ def _download_tiktok_api(url: str, download_folder: Path, audio_only: bool = Fal
                     )
 
             if audio_only:
-                media_url = video_info.get('music') or video_info.get('play')
+                candidate_urls = [u for u in [video_info.get('music'), video_info.get('play')] if u]
                 ext = "mp3"
             else:
                 # Prefer 1080p Full HD (hdplay) -> standard play -> wmplay
-                media_url = video_info.get('hdplay') or video_info.get('play') or video_info.get('wmplay')
+                candidate_urls = [u for u in [video_info.get('hdplay'), video_info.get('play'), video_info.get('wmplay')] if u]
                 ext = "mp4"
 
-            if not media_url:
+            if not candidate_urls:
                 return VideoDownloadResult(success=False, error_message="No playable media link found.")
                 
             video_id = video_info.get('id')
-            direct_web_url = f"https://www.tikwm.com/video/media/play/{video_id}.mp4" if video_id else media_url
+            direct_web_url = f"https://www.tikwm.com/video/media/play/{video_id}.mp4" if video_id else candidate_urls[0]
 
             title = video_info.get('title') or "TikTok Media"
             author = video_info.get('author', {}).get('nickname') or "TikTok Creator"
@@ -178,24 +211,39 @@ def _download_tiktok_api(url: str, download_folder: Path, audio_only: bool = Fal
             
             unique_id = str(uuid.uuid4())[:8]
             target_path = download_folder / f"tiktok_{unique_id}.{ext}"
-            
-            with client.stream('GET', media_url, headers=headers, follow_redirects=True) as stream_resp:
-                if stream_resp.status_code != 200:
-                    return VideoDownloadResult(success=False, error_message=f"Failed to stream media (HTTP {stream_resp.status_code})")
-                
-                downloaded_bytes = 0
-                max_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-                
-                with open(target_path, 'wb') as f:
-                    for chunk in stream_resp.iter_bytes(chunk_size=65536):
-                        downloaded_bytes += len(chunk)
-                        if downloaded_bytes > max_bytes:
-                            target_path.unlink(missing_ok=True)
-                            return VideoDownloadResult(
-                                success=False,
-                                error_message=f"ទំហំឯកសារធំជាង {MAX_FILE_SIZE_MB} MB ដែលលើសពីកម្រិត Telegram Bot អនុញ្ញាត។"
-                            )
-                        f.write(chunk)
+
+            downloaded_bytes = 0
+            last_http_status = None
+            stream_success = False
+            max_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+
+            for media_url in candidate_urls:
+                try:
+                    with client.stream('GET', media_url, headers=headers, follow_redirects=True) as stream_resp:
+                        last_http_status = stream_resp.status_code
+                        if stream_resp.status_code != 200:
+                            continue
+
+                        downloaded_bytes = 0
+                        with open(target_path, 'wb') as f:
+                            for chunk in stream_resp.iter_bytes(chunk_size=65536):
+                                downloaded_bytes += len(chunk)
+                                if downloaded_bytes > max_bytes:
+                                    target_path.unlink(missing_ok=True)
+                                    return VideoDownloadResult(
+                                        success=False,
+                                        error_message=f"ទំហំឯកសារធំជាង {MAX_FILE_SIZE_MB} MB ដែលលើសពីកម្រិត Telegram Bot អនុញ្ញាត។"
+                                    )
+                                f.write(chunk)
+                        if downloaded_bytes > 0:
+                            stream_success = True
+                            break
+                except Exception:
+                    target_path.unlink(missing_ok=True)
+                    continue
+
+            if not stream_success:
+                return VideoDownloadResult(success=False, error_message=f"Failed to stream media (HTTP {last_http_status})")
                         
             file_size_mb = round(downloaded_bytes / (1024 * 1024), 2)
             return VideoDownloadResult(
@@ -480,13 +528,14 @@ def _sync_download(url: str, download_folder: Path, quality: str = "best", audio
 
 async def download_video_async(url: str, quality: str = "best") -> VideoDownloadResult:
     """Asynchronously download video with chosen quality and hard timeout protection."""
+    dl_timeout = 35.0 if is_youtube_url(url) else 60.0
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(_sync_download, url, DOWNLOAD_DIR, quality, False),
-            timeout=35.0
+            timeout=dl_timeout
         )
     except asyncio.TimeoutError:
-        logger.warning(f"download_video_async timed out after 35s for {url}")
+        logger.warning(f"download_video_async timed out after {dl_timeout}s for {url}")
         if is_youtube_url(url):
             oembed_info = fetch_youtube_oembed(url)
             o_title = (oembed_info.get("title") if oembed_info else "") or ""

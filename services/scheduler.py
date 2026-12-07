@@ -338,3 +338,23 @@ def setup_scheduler(app: Application):
         name="crypto_price_alerts_checker"
     )
     logger.info("Registered crypto price alerts checker job (every 300s).")
+
+    # 7. Cloud Keep-Alive Ping (prevents Render free tier 15-min idle sleep when possible)
+    import os
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        async def keep_alive_ping_job(context):
+            try:
+                import httpx
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.get(f"{render_url}/")
+            except Exception as e_ka:
+                logger.debug(f"Keep-alive ping error: {e_ka}")
+
+        job_queue.run_repeating(
+            keep_alive_ping_job,
+            interval=540,  # every 9 minutes
+            first=120,
+            name="cloud_keep_alive_ping"
+        )
+        logger.info(f"Registered 9-minute cloud keep-alive ping for {render_url}.")
